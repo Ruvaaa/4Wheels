@@ -14,10 +14,15 @@ export interface TaxonomyNode {
   subtopics: string[];
 }
 
+export interface TopicSelection {
+  category: string;
+  subtopic: string;
+}
+
 export interface WheelSelection {
-  technical: string;
-  application: string;
-  activity: string;
+  technical: TopicSelection;
+  application: TopicSelection;
+  activity: TopicSelection;
   duration: string;
 }
 
@@ -25,6 +30,7 @@ export interface Mission {
   id: string;
   title: string;
   selection: WheelSelection;
+  durationMinutes: number;
   difficulty: Difficulty;
   explanation: string;
   relevance: string;

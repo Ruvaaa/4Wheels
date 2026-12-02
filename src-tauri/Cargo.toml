@@ -1,6 +1,6 @@
 [package]
 name = "four-wheels"
-version = "0.1.0"
+version = "0.1.2"
 description = "A personal roulette-style exploration tool"
 authors = ["you"]
 edition = "2024"

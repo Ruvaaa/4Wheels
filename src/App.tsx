@@ -1,23 +1,34 @@
 import { useEffect, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
-import { Settings, LockKeyhole, UnlockKeyhole, RotateCw, Bookmark, RefreshCw, Play, ChevronDown, X, Trash2, Clock3, Gauge, Cpu, CircleAlert } from "lucide-react";
+import { Settings, LockKeyhole, UnlockKeyhole, RotateCw, Bookmark, RefreshCw, Play, ChevronDown, X, Trash2, Clock3, Gauge, CircleAlert, Check } from "lucide-react";
 import "./App.css";
-import type { Difficulty, Mission, MissionStatus, WheelSelection } from "./types";
-import { technicalTaxonomy, applicationTaxonomy, activityTaxonomy, durationOptions, flattenTaxonomy } from "./data/taxonomies";
+import type { Difficulty, Mission, MissionStatus, TaxonomyNode, TopicSelection, WheelSelection } from "./types";
+import { technicalTaxonomy, applicationTaxonomy, activityTaxonomy, durationOptions, flattenTaxonomy, useExplorationTimer } from "./data/taxonomies";
 import { buildMission, generateSelection } from "./engine/missionGenerator";
 import { repository } from "./data/repository";
 
-const wheels: { key: keyof WheelSelection; label: string; options: string[] }[] = [
+type TopicWheelKey = "technical" | "application" | "activity";
+type RouletteWheel =
+  | { key: TopicWheelKey; label: string; options: TopicSelection[] }
+  | { key: "duration"; label: string; options: readonly string[] };
+
+const wheels: RouletteWheel[] = [
   { key: "technical", label: "Technical Domain", options: flattenTaxonomy(technicalTaxonomy) },
   { key: "application", label: "Application Domain", options: flattenTaxonomy(applicationTaxonomy) },
   { key: "activity", label: "Activity", options: flattenTaxonomy(activityTaxonomy) },
   { key: "duration", label: "Duration", options: durationOptions },
 ];
 
+function findInitialTopic(taxonomy: TaxonomyNode[], subtopic: string): TopicSelection {
+  const topic = flattenTaxonomy(taxonomy).find((item) => item.subtopic === subtopic);
+  if (!topic) throw new Error(`Missing initial taxonomy topic: ${subtopic}`);
+  return topic;
+}
+
 const initialSelection: WheelSelection = {
-  technical: "Prompt Engineering",
-  application: "Scientific Research",
-  activity: "Build a Prototype",
+  technical: findInitialTopic(technicalTaxonomy, "Prompt Engineering"),
+  application: findInitialTopic(applicationTaxonomy, "Exoplanet Detection"),
+  activity: findInitialTopic(activityTaxonomy, "Build a Prototype"),
   duration: "1–2 hours",
 };
 
@@ -28,17 +39,23 @@ function App() {
   const [mission, setMission] = useState<Mission | null>(null);
   const [history, setHistory] = useState<Mission[]>([]);
   const [saved, setSaved] = useState<Mission[]>([]);
+  const [ready, setReady] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [savedOpen, setSavedOpen] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [error, setError] = useState("");
-  const [difficulty, setDifficulty] = useState<Difficulty>("Intermediate");
   const [settings, setSettings] = useState(repository.getSettings());
+  const [difficulty, setDifficulty] = useState<Difficulty>(
+    settings.difficulty === "Adaptive" ? "Intermediate" : settings.difficulty,
+  );
 
   useEffect(() => {
-    repository.initialize().finally(() => {
+    repository.initialize().then(() => {
       setHistory(repository.getHistory());
       setSaved(repository.getMissions().filter((item) => item.status === "saved"));
+      setReady(true);
+    }).catch((caught: unknown) => {
+      setError(caught instanceof Error ? caught.message : "Could not load saved explorations.");
     });
   }, []);
 
@@ -48,12 +65,21 @@ function App() {
     setExpanded(false);
     const signatures = repository.getSignatures();
     try {
-      const next = generateSelection(signatures.all, signatures.subjects, settings.strictMode, locks, selection);
+      const effectiveLocks = { ...locks };
+      if (only) {
+        for (const wheel of wheels) {
+          if (wheel.key !== only) effectiveLocks[wheel.key] = true;
+        }
+      }
+      const next = generateSelection(signatures.all, signatures.subjects, settings.strictMode, effectiveLocks, selection);
       const keys = only ? [only] : wheels.map((wheel) => wheel.key).filter((key) => !locks[key]);
       keys.forEach((key) => setSpinning((current) => ({ ...current, [key]: true })));
       window.setTimeout(() => {
         void (async () => {
-          const generated = buildMission(next, difficulty);
+          const generated = buildMission(next, difficulty, {
+            softwareInventory: settings.softwareInventory,
+            hardwareInventory: settings.hardwareInventory,
+          });
           await repository.recordDiscovery(generated);
           setSelection(next);
           setSpinning({});
@@ -74,10 +100,27 @@ function App() {
   const saveMission = async (status: MissionStatus = "saved") => {
     if (!mission) return;
     const updated = { ...mission, status };
-    setMission(updated);
-    await repository.saveMission(updated);
-    setHistory(repository.getHistory());
-    setSaved(repository.getMissions().filter((item) => item.status === "saved"));
+    try {
+      await repository.saveMission(updated);
+      setMission(updated);
+      setHistory(repository.getHistory());
+      setSaved(repository.getMissions().filter((item) => item.status === "saved"));
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Could not save this exploration.");
+    }
+  };
+
+  const completeMission = async () => {
+    if (!mission || mission.status === "completed") return;
+    const updated = { ...mission, status: "completed" as const, completedAt: new Date().toISOString() };
+    try {
+      await repository.saveMission(updated);
+      setMission(updated);
+      setHistory(repository.getHistory());
+      setSaved(repository.getMissions().filter((item) => item.status === "saved"));
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Could not mark this exploration completed.");
+    }
   };
 
   const lockSelections = () => {
@@ -86,8 +129,27 @@ function App() {
 
   const clearHistory = async () => {
     if (!window.confirm("Clear every generated roulette combination?")) return;
-    await repository.resetHistory();
-    setHistory([]);
+    try {
+      await repository.resetHistory();
+      setHistory([]);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Could not clear roulette history.");
+    }
+  };
+
+  const changeSettings = async (next: ReturnType<typeof repository.getSettings>) => {
+    try {
+      await repository.saveSettings(next);
+      setSettings(next);
+      if (next.difficulty !== "Adaptive") setDifficulty(next.difficulty);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Could not save settings.");
+    }
+  };
+
+  const changeDifficulty = (value: Difficulty) => {
+    setDifficulty(value);
+    void changeSettings({ ...settings, difficulty: value });
   };
 
   return (
@@ -127,26 +189,27 @@ function App() {
                   <AnimatePresence mode="wait">
                     <motion.div
                       className="dial-value"
-                      key={selection[wheel.key]}
+                      key={wheel.key === "duration" ? selection.duration : `${selection[wheel.key].category}:${selection[wheel.key].subtopic}`}
                       initial={{ y: -30, opacity: 0, rotate: -8 }}
                       animate={{ y: 0, opacity: 1, rotate: 0 }}
                       exit={{ y: 30, opacity: 0, rotate: 8 }}
                       transition={{ duration: 0.36, ease: "easeOut" }}
                     >
-                      {selection[wheel.key]}
+                      {wheel.key === "duration" ? selection.duration : selection[wheel.key].subtopic}
                     </motion.div>
                   </AnimatePresence>
+                  {wheel.key !== "duration" && <div className="dial-category">{selection[wheel.key].category}</div>}
                 </div>
               </div>
-              <button className="individual-spin" onClick={() => spin(wheel.key)} disabled={Boolean(locks[wheel.key])}>
-                <RotateCw size={14} />{locks[wheel.key] ? "Locked" : "Spin"}
+              <button className="individual-spin" onClick={() => spin(wheel.key)} disabled={!ready || Boolean(locks[wheel.key])}>
+                <RotateCw size={14} />{locks[wheel.key] ? "Locked" : ready ? "Spin" : "Loading"}
               </button>
             </motion.article>
           ))}
         </section>
 
         <div className="ride-action">
-          <motion.button whileTap={{ scale: 0.985 }} className="ride-button" onClick={() => spin()} disabled={Object.values(spinning).some(Boolean)}>
+          <motion.button whileTap={{ scale: 0.985 }} className="ride-button" onClick={() => spin()} disabled={!ready || Object.values(spinning).some(Boolean)}>
             Let&apos;s Go for a Ride
           </motion.button>
           <p>Lock what you like. Spin what you don&apos;t.</p>
@@ -161,7 +224,9 @@ function App() {
                 <h2>{mission.title}</h2>
                 <p>{mission.explanation}</p>
                 <div className="mission-tags">
-                  <span>{mission.selection.technical}</span><span>{mission.selection.application}</span>
+                  <span>{mission.selection.technical.category} · {mission.selection.technical.subtopic}</span>
+                  <span>{mission.selection.application.category} · {mission.selection.application.subtopic}</span>
+                  <span>{mission.selection.activity.category} · {mission.selection.activity.subtopic}</span>
                   <span><Gauge size={12} />{mission.difficulty}</span><span><Clock3 size={12} />{mission.selection.duration}</span>
                 </div>
               </div>
@@ -170,7 +235,12 @@ function App() {
                 <button onClick={() => saveMission("saved")}><Bookmark size={14} />Save</button>
                 <button onClick={regenerate}><RefreshCw size={14} />Regenerate</button>
                 <button onClick={lockSelections}><LockKeyhole size={14} />Lock These</button>
+                <button className={mission.status === "completed" ? "completed-action" : ""} onClick={completeMission} disabled={mission.status === "completed"}>
+                  <Check size={14} />{mission.status === "completed" ? "Completed" : "Mark as completed"}
+                </button>
               </div>
+              <ExplorationTimer key={mission.id} durationMinutes={mission.durationMinutes} isMultiDay={mission.selection.duration === "Multi-day project"} />
+              {mission.completedAt && <div className="completed-note"><Check size={13} />Completed {new Date(mission.completedAt).toLocaleString()}</div>}
               <button className="expand-button" onClick={() => setExpanded((value) => !value)}>
                 {expanded ? "Hide details" : "View details"}<ChevronDown size={14} className={expanded ? "rotated" : ""} />
               </button>
@@ -198,8 +268,8 @@ function App() {
             <div className="recent-list">
               {history.slice(0, 4).map((item) => (
                 <button key={item.id} onClick={() => setSelection(item.selection)}>
-                  <span>{item.selection.technical}</span>
-                  <small>{item.selection.activity} · {item.selection.duration}</small>
+                  <span>{item.selection.technical.subtopic}</span>
+                  <small>{item.selection.activity.subtopic} · {item.selection.duration}{item.status === "completed" ? " · Completed" : ""}</small>
                 </button>
               ))}
             </div>
@@ -210,10 +280,10 @@ function App() {
       {settingsOpen && <SettingsModal
         settings={settings}
         difficulty={difficulty}
-        onDifficulty={setDifficulty}
+        onDifficulty={changeDifficulty}
         onClose={() => setSettingsOpen(false)}
         onClear={clearHistory}
-        onChange={async (next) => { setSettings(next); await repository.saveSettings(next); }}
+        onChange={changeSettings}
       />}
       {savedOpen && <SavedModal saved={saved} onClose={() => setSavedOpen(false)} onOpen={(item) => { setSelection(item.selection); setMission(item); setSavedOpen(false); }} />}
     </div>
@@ -228,6 +298,16 @@ function SettingsModal({ settings, difficulty, onDifficulty, onClose, onClear, o
   onClear: () => void;
   onChange: (next: ReturnType<typeof repository.getSettings>) => void;
 }) {
+  const [softwareText, setSoftwareText] = useState(settings.softwareInventory.join(", "));
+  const [hardwareText, setHardwareText] = useState(settings.hardwareInventory.join(", "));
+
+  const editInventory = (key: "softwareInventory" | "hardwareInventory", value: string) => {
+    onChange({
+      ...settings,
+      [key]: value.split(",").map((item) => item.trim()).filter(Boolean),
+    });
+  };
+
   return (
     <motion.div className="modal-backdrop" initial={{ opacity: 0 }} animate={{ opacity: 1 }} onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
       <motion.section className="modal" role="dialog" aria-modal="true" initial={{ scale: 0.97, y: 8 }} animate={{ scale: 1, y: 0 }}>
@@ -236,19 +316,19 @@ function SettingsModal({ settings, difficulty, onDifficulty, onClose, onClear, o
           <h3>Difficulty</h3>
           <div className="choice-row">{(["Beginner","Intermediate","Advanced"] as Difficulty[]).map((value) => <button key={value} className={difficulty === value ? "selected" : ""} onClick={() => onDifficulty(value)}>{value}</button>)}</div>
         </div>
-        <div className="settings-section">
-          <h3>Interest preferences</h3>
-          <div className="choice-row"><button className="selected">Balanced</button><button>Curious discovery</button><button>Familiar topics</button></div>
-        </div>
         <div className="settings-section toggle-section">
           <div><h3>Strict duplicate prevention</h3><p>Do not repeat the same subject and activity even when duration changes.</p></div>
           <button className={settings.strictMode ? "switch on" : "switch"} onClick={() => onChange({ ...settings, strictMode: !settings.strictMode })}><span /></button>
         </div>
         <div className="settings-section resource-list">
-          <h3>Installed tools</h3>
-          <p>Python · TensorFlow · Keras · scikit-learn · Windows</p>
-          <h3>Hardware</h3>
-          <p><Cpu size={14} /> Acer Swift Go 14 · Robotico Ultimate Mega 2560 R3</p>
+          <label><h3>Installed software</h3>
+            <input value={softwareText} onChange={(event) => setSoftwareText(event.currentTarget.value)} onBlur={() => editInventory("softwareInventory", softwareText)} />
+            <small>Separate tools with commas.</small>
+          </label>
+          <label><h3>Hardware you own</h3>
+            <input value={hardwareText} onChange={(event) => setHardwareText(event.currentTarget.value)} onBlur={() => editInventory("hardwareInventory", hardwareText)} />
+            <small>Kit contents are not assumed; verify individual parts before a hardware activity.</small>
+          </label>
         </div>
         <button className="clear-history" onClick={onClear}><Trash2 size={14} />Clear roulette history</button>
       </motion.section>
@@ -264,6 +344,35 @@ function SavedModal({ saved, onClose, onOpen }: { saved: Mission[]; onClose: () 
         {saved.length === 0 ? <div className="saved-empty">Nothing saved yet.</div> : <div className="saved-list">{saved.map((item) => <button key={item.id} onClick={() => onOpen(item)}><span>{item.title}</span><small>{item.selection.duration}</small></button>)}</div>}
       </motion.section>
     </motion.div>
+  );
+}
+
+function ExplorationTimer({ durationMinutes, isMultiDay }: { durationMinutes: number; isMultiDay: boolean }) {
+  const timer = useExplorationTimer(durationMinutes);
+
+  return (
+    <section className="exploration-timer" aria-label="Exploration timer">
+      <div className="timer-readout">
+        <span className="timer-label">{isMultiDay ? "WORK SESSION" : "TIME TO EXPLORE"}</span>
+        <strong>{timer.formattedTime}</strong>
+        <div className="timer-progress" role="progressbar" aria-valuenow={Math.round(timer.progress * 100)} aria-valuemin={0} aria-valuemax={100}>
+          <span style={{ width: `${timer.progress * 100}%` }} />
+        </div>
+        {isMultiDay && <small>One 60-minute session, not the full project duration.</small>}
+      </div>
+      <div className="timer-controls">
+        {timer.status === "idle" && <button onClick={timer.start}><Play size={13} />Start</button>}
+        {timer.status === "running" && <button onClick={timer.pause}>Pause</button>}
+        {timer.status === "paused" && <button onClick={timer.resume}><Play size={13} />Resume</button>}
+        <button onClick={timer.reset}><RotateCw size={13} />Reset</button>
+      </div>
+      {timer.hasExpired && (
+        <div className="timer-expired" role="status">
+          <span>Time&apos;s up! You can keep exploring or reset the timer.</span>
+          <button onClick={timer.keepExploring}>Continue exploring</button>
+        </div>
+      )}
+    </section>
   );
 }
 

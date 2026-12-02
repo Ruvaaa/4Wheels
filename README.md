@@ -8,7 +8,9 @@
 
 - Spin all unlocked wheels or spin a single wheel.
 - Lock selections you want to keep.
-- Generate duration-aware exploration ideas with prerequisites, resources, steps, and expected outcomes.
+- Generate category-aware, duration-specific explorations with prerequisites, available tools, steps, and expected outcomes.
+- Use the built-in countdown with start, pause, resume, reset, and a gentle time-up notice.
+- Mark explorations complete separately from the timer; completion dates and combination history persist in SQLite.
 - View recent discoveries and optionally save ideas for later.
 - Configure difficulty, duplicate prevention, and local history from Settings.
 - Keep generated combinations and saved items on your device. No external AI API is required.
